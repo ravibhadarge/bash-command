@@ -1,0 +1,188 @@
+stages:
+  - build
+  - test
+  - code_scan
+  - dependency_scan
+  - filesystem_scan
+  - image_build_scan
+  - deploy
+
+variables:
+  MAVEN_OPTS: "-Dmaven.repo.local=$CI_PROJECT_DIR/.m2/repository"
+  DOCKER_IMAGE: "ravibhadarge/demo"
+  IMAGE_TAG: "$CI_COMMIT_SHA"
+
+  K8S_NAMESPACE: "production"
+  K8S_DEPLOYMENT: "demo-app"
+  K8S_CONTAINER: "demo-app"
+
+  SONAR_PROJECT_KEY: "java-app"
+
+cache:
+  key: maven-cache
+  paths:
+    - .m2/repository/
+
+# 1. BUILD
+build:
+  stage: build
+  image: maven:3.9.9-eclipse-temurin-21
+  script:
+    - echo "Building Java application"
+    - mvn -B clean package -DskipTests
+  artifacts:
+    paths:
+      - target/*.jar
+      - target/classes/
+      - target/test-classes/
+    expire_in: 1 day
+
+# 2. TEST
+test:
+  stage: test
+  image: maven:3.9.9-eclipse-temurin-21
+  script:
+    - echo "Running JUnit tests"
+    - mvn -B test
+  artifacts:
+    when: always
+    reports:
+      junit: target/surefire-reports/TEST-*.xml
+
+# 3. SONARQUBE CODE SCAN
+sonarqube_scan:
+  stage: code_scan
+  image: maven:3.9.9-eclipse-temurin-21
+  script:
+    - echo "Running SonarQube analysis"
+    - >
+      mvn -B sonar:sonar
+      -Dsonar.projectKey=$SONAR_PROJECT_KEY
+      -Dsonar.host.url=$SONAR_HOST_URL
+      -Dsonar.token=$SONAR_TOKEN
+      -Dsonar.qualitygate.wait=true
+      -Dsonar.qualitygate.timeout=300
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+# 4. OWASP DEPENDENCY SCAN
+owasp_scan:
+  stage: dependency_scan
+  image: maven:3.9.9-eclipse-temurin-21
+  script:
+    - echo "Scanning Maven dependencies"
+    - >
+      mvn -B
+      org.owasp:dependency-check-maven:12.1.0:check
+      -DfailBuildOnCVSS=7.0
+  artifacts:
+    when: always
+    paths:
+      - target/dependency-check-report.html
+      - target/dependency-check-report.json
+    expire_in: 7 days
+
+# 5. SNYK DEPENDENCY SCAN
+snyk_scan:
+  stage: dependency_scan
+  image:
+    name: snyk/snyk:maven
+    entrypoint: [""]
+  script:
+    - echo "Running Snyk security scan"
+    - snyk test --severity-threshold=high
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+
+# 6. TRIVY FILESYSTEM SCAN
+trivy_filesystem_scan:
+  stage: filesystem_scan
+  image:
+    name: aquasec/trivy:0.58.2
+    entrypoint: [""]
+  script:
+    - echo "Scanning source code and filesystem"
+    - trivy fs --scanners vuln,secret,misconfig --severity HIGH,CRITICAL --exit-code 1 .
+
+# 7. DOCKER BUILD + TRIVY IMAGE SCAN + PUSH
+docker_build_scan_push:
+  stage: image_build_scan
+  image: docker:27.5.1-cli
+  services:
+    - name: docker:27.5.1-dind
+      alias: docker
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "$DOCKER_TLS_CERTDIR/client"
+  before_script:
+    - docker info
+  script:
+    - echo "Building Docker image"
+    - docker build -t "$DOCKER_IMAGE:$IMAGE_TAG" .
+
+    - echo "Saving Docker image for Trivy scan"
+    - docker save -o image.tar "$DOCKER_IMAGE:$IMAGE_TAG"
+
+    - echo "Scanning Docker image with Trivy"
+    - docker run --rm
+      -v "$PWD:/work"
+      -w /work
+      aquasec/trivy:0.58.2
+      image --input image.tar
+      --severity HIGH,CRITICAL
+      --exit-code 1
+
+    - echo "Logging into Docker Hub"
+    - echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+
+    - echo "Pushing Docker image"
+    - docker push "$DOCKER_IMAGE:$IMAGE_TAG"
+
+    - docker logout
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+# 8. KUBERNETES PRODUCTION DEPLOYMENT
+deploy_production:
+  stage: deploy
+  image:
+    name: registry.k8s.io/kubectl:v1.35.0
+    entrypoint: [""]
+  script:
+    - echo "Connecting to Kubernetes cluster"
+    - test -f "$KUBE_CONFIG_FILE"
+    - export KUBECONFIG="$KUBE_CONFIG_FILE"
+
+    - echo "Checking Kubernetes cluster"
+    - kubectl get nodes
+
+    - echo "Deploying application"
+    - kubectl set image deployment/$K8S_DEPLOYMENT
+      $K8S_CONTAINER=$DOCKER_IMAGE:$IMAGE_TAG
+      -n $K8S_NAMESPACE
+
+    - echo "Checking rollout status"
+    - |
+      if ! kubectl rollout status deployment/$K8S_DEPLOYMENT \
+        -n $K8S_NAMESPACE --timeout=180s; then
+        echo "Deployment failed. Attempting rollback."
+        kubectl rollout undo deployment/$K8S_DEPLOYMENT \
+          -n $K8S_NAMESPACE || true
+        exit 1
+      fi
+
+    - echo "Deployment successful"
+    - kubectl get pods -n $K8S_NAMESPACE
+    - kubectl get services -n $K8S_NAMESPACE
+
+  environment:
+    name: production
+
+  resource_group: production
+
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
